@@ -25,7 +25,7 @@ INSTRUCTIONS = (
     "2) inspect_kdp_cover_pdf: send a cover PDF, PNG or JPG as base64 with the book specs; returns width, height and "
     "spine deltas in inches, millimeters and points, effective DPI, safe-zone text issues and a fixable verdict (free). "
     "3) repair_kdp_cover_pdf: returns the corrected print-ready PDF as base64; needs an order_id (cover pack) or an x402 "
-    "payment of 0.25 USDC on Base or Solana. Covers under 200 DPI or needing more than 12% stretch are refused, never sold. "
+    "payment of 0.25 USDC on Base or Solana. For a $15 single-cover order pass its job_id with the order_id. Covers under 200 DPI or needing more than 12% stretch are refused, never sold. "
     "4) generate_amazon_ads_bulksheet: send the seller's own exported Search Term Report (CSV, TSV or XLSX as text or "
     "base64); returns wasted-spend negatives, bid cuts and exact-match graduations as an Amazon Ads bulk CSV. The first "
     "call per network gets a free summary; the CSV needs an Ads Pro order_id or 0.25 USDC x402. "
@@ -122,9 +122,15 @@ TOOLS = [
         "name": "repair_kdp_cover_pdf",
         "title": "Repair a KDP paperback cover (paid)",
         "description": "Deterministically rebuilds the cover at the exact KDP MediaBox: panels re-anchored to the folds, "
-                       "spine re-centred, missing bleed mirrored. Vector PDFs stay vector. Needs order_id or x402 (0.25 USDC).",
-        "inputSchema": {"type": "object", "properties": {**_FILE_PROPS, **_COVER_SPEC_PROPS, **_PAYMENT_PROPS},
-                        "required": ["file_base64", "trim_w", "trim_h", "page_count"], "additionalProperties": False},
+                       "spine re-centred, missing bleed mirrored. Vector PDFs stay vector. Needs order_id or x402 (0.25 USDC). "
+                       "Pass job_id (from POST /v1/covers/inspect or a $15 single-cover order) to repair or re-download "
+                       "that stored job instead of uploading the file again.",
+        "inputSchema": {"type": "object", "properties": {
+            **_FILE_PROPS, **_COVER_SPEC_PROPS, **_PAYMENT_PROPS,
+            "job_id": {"type": "string", "description": "Existing inspected cover job (job_...). Replaces file_base64 and "
+                                                        "the cover spec; required for a $15 single-cover order key."}},
+            "anyOf": [{"required": ["job_id"]}, {"required": ["file_base64", "trim_w", "trim_h", "page_count"]}],
+            "additionalProperties": False},
         "outputSchema": {"type": "object", "description": "Repaired cover delivery.", "properties": {
             "pdf_base64": {"type": "string", "description": "The print-ready PDF, base64."},
             "download_url": {"type": "string", "description": "Re-download URL (job id is the bearer key)."},
@@ -246,13 +252,20 @@ def call_tool(store: billing.Store, name: str, args: Dict[str, Any], visitor: st
                                       include_svg=args.get("include_svg", True) is not False)
             return _result(report)
         if name == "repair_kdp_cover_pdf":
-            data = service.b64decode(args.get("file_base64"), "file_base64", ce.MAX_UPLOAD_BYTES)
-            params = {k: args.get(k) for k in service.COVER_PARAM_KEYS}
-            report = service.inspect_and_store(store, data, args.get("filename") or "cover", params)
-            job_id = report["job_id"]
-            if not report["fixable"] or not report["fix_needed"]:
-                return _tool_error("No paid repair for this cover", {"status": report["status"], "job_id": job_id,
-                                                                     "offer": report["offer"]})
+            if args.get("job_id"):
+                job_id = str(args["job_id"])
+                job_row, report = service.job_report(store, job_id)
+                if job_row["kind"] != "cover":
+                    return _tool_error("job_id is not a cover job", {"job_id": job_id})
+                status = report.get("status")
+                offer = service.cover_offer(report, job_id) if report else None
+            else:
+                data = service.b64decode(args.get("file_base64"), "file_base64", ce.MAX_UPLOAD_BYTES)
+                params = {k: args.get(k) for k in service.COVER_PARAM_KEYS}
+                report = service.inspect_and_store(store, data, args.get("filename") or "cover", params)
+                job_id, status, offer = report["job_id"], report["status"], report["offer"]
+            if not report.get("fixable") or not report.get("fix_needed", True):
+                return _tool_error("No paid repair for this cover", {"status": status, "job_id": job_id, "offer": offer})
             out = service.pay_and_repair(store, job_id, args.get("order_id"), args.get("x402_base_tx_hash"),
                                          args.get("x402_solana_signature"), verifier)
             pdf, _ = service.repair_job(store, job_id)

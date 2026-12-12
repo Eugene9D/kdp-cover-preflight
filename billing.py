@@ -37,10 +37,15 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import cover_engine
+
 ROOT = Path(__file__).resolve().parent
 SERVICE = "kdppreflight"
 STRIPE_API_BASE = "https://api.stripe.com"
 WEBHOOK_TOLERANCE_SECONDS = 300
+CHECKOUT_TTL_SECONDS = 3600          # Stripe Checkout Session expires_at for single_cover orders
+PENDING_STALE_SECONDS = CHECKOUT_TTL_SECONDS + 600
+CLAIM_STALE_SECONDS = 300            # in-flight pack / x402 claim on a job is abandoned after this
 X402_PRICE_USDC = "0.25"
 X402_ATOMIC = "250000"
 BASE_WALLET = "0xD8B456233C19BEC2027606f9e12914d8B7aABCdF"
@@ -102,6 +107,9 @@ CREATE TABLE IF NOT EXISTS free_usage (
 CREATE TABLE IF NOT EXISTS x402_payments (
   tx_ref TEXT PRIMARY KEY, network TEXT NOT NULL, product TEXT NOT NULL, job_id TEXT, proof_json TEXT,
   created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS orders_job ON orders(job_id);
+CREATE TABLE IF NOT EXISTS job_claims (
+  job_id TEXT PRIMARY KEY, rail TEXT NOT NULL, token TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS support_tickets (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, email TEXT, topic TEXT, order_id TEXT, message TEXT NOT NULL);
 """
@@ -333,6 +341,63 @@ def new_order_id() -> str:
     return "ord_" + secrets.token_urlsafe(24)
 
 
+def _expire_order(store: Store, order_id: str, reason: str) -> None:
+    store.execute("UPDATE orders SET status='expired', status_reason=?, updated_at=? WHERE order_id=? AND status='pending'",
+                  (reason, int(time.time()), order_id))
+
+
+def reconcile_single_pending(client: StripeClient, store: Store, job_id: str) -> None:
+    """Settle or expire abandoned $15 checkouts on job_id so a new one can start. Paid sessions are applied first."""
+    now = int(time.time())
+    for order in store.all("SELECT * FROM orders WHERE job_id=? AND plan='single_cover' AND status='pending'", (job_id,)):
+        sid, lookup_failed = order["stripe_session_id"], False
+        if sid and client.configured:
+            try:
+                session = client.request("GET", f"/v1/checkout/sessions/{sid}")
+            except BillingError:
+                session, lookup_failed = None, True
+            if session is not None:
+                if session.get("payment_status") == "paid":
+                    try:
+                        apply_paid_session(store, session)
+                    except BillingError:
+                        pass
+                    continue
+                if session.get("status") == "expired":
+                    _expire_order(store, order["order_id"], "checkout_expired")
+                    continue
+                if session.get("status") == "open":
+                    continue
+        if now - int(order["created_at"]) > PENDING_STALE_SECONDS and not lookup_failed:
+            _expire_order(store, order["order_id"], "checkout_abandoned")
+
+
+def claim_job(store: Store, job_id: str, rail: str, order_id: Optional[str] = None) -> str:
+    """Serialize pack and x402 payments for one job. Returns a token for release_job_claim.
+
+    An unexpired $15 checkout reserves its job, so pack and x402 must not pay for the same cover meanwhile
+    (unless order_id is that checkout's own order)."""
+    token = secrets.token_hex(8)
+    now = int(time.time())
+
+    def run(conn: sqlite3.Connection):
+        pending = conn.execute("SELECT order_id FROM orders WHERE job_id=? AND plan='single_cover' AND status='pending' "
+                               "AND created_at>?", (job_id, now - PENDING_STALE_SECONDS)).fetchone()
+        if pending and pending["order_id"] != order_id:
+            raise BillingError("A $15 card checkout is open for this cover. Finish it, or retry after it expires "
+                               f"({CHECKOUT_TTL_SECONDS // 60} minutes).", 409)
+        conn.execute("DELETE FROM job_claims WHERE job_id=? AND created_at<=?", (job_id, now - CLAIM_STALE_SECONDS))
+        if conn.execute("SELECT 1 FROM job_claims WHERE job_id=?", (job_id,)).fetchone():
+            raise BillingError("A payment for this cover is already in progress. Retry in a moment.", 409)
+        conn.execute("INSERT INTO job_claims (job_id, rail, token, created_at) VALUES (?,?,?,?)", (job_id, rail, token, now))
+    store.transaction(run)
+    return token
+
+
+def release_job_claim(store: Store, job_id: str, token: str) -> None:
+    store.execute("DELETE FROM job_claims WHERE job_id=? AND token=?", (job_id, token))
+
+
 def create_checkout(client: StripeClient, store: Store, plan: str, base_url: str, job_id: Optional[str] = None) -> Dict[str, Any]:
     if plan not in PLANS:
         raise BillingError("plan must be one of: " + ", ".join(PLANS), 400)
@@ -342,19 +407,35 @@ def create_checkout(client: StripeClient, store: Store, plan: str, base_url: str
         if not job or job["kind"] != "cover":
             raise BillingError("single_cover needs the job_id of an inspected cover (POST /v1/covers/inspect first)", 400)
         report = json.loads(job["report_json"] or "{}")
-        if not report.get("fixable"):
+        stale = cover_engine.stored_report_refusals(report)
+        if not report.get("fixable") or stale:
             raise BillingError("This cover failed the eligibility gate, so it is not for sale: "
-                               + " ".join(report.get("refusal_reasons", [])), 422)
+                               + " ".join(report.get("refusal_reasons") or stale), 422)
         if not report.get("fix_needed", True):
             raise BillingError("This cover already matches KDP; there is nothing to repair.", 409)
+        if job["paid_via"]:
+            raise BillingError("This cover is already paid for. Open your order page or GET /v1/jobs/{job_id}/cover.pdf.", 409)
+        if not job["source_path"] or not Path(job["source_path"]).is_file():
+            raise BillingError("The source upload has passed its retention window. Inspect the cover again (free).", 410)
     if not client.configured:
         raise BillingError("Card checkout is not configured on this server yet. Use the x402 USDC rail or open a "
                            "ticket at /support.", 503)
+    if plan == "single_cover":
+        reconcile_single_pending(client, store, job_id)
     order_id = new_order_id()
     now = int(time.time())
-    store.execute("INSERT INTO orders (order_id, plan, status, amount_cents, credits_total, job_id, created_at, updated_at) "
-                  "VALUES (?,?,?,?,?,?,?,?)", (order_id, plan, "pending", spec["amount_cents"], spec["credits"],
-                                               job_id if plan == "single_cover" else None, now, now))
+    bound = job_id if plan == "single_cover" else None
+    cur = store.execute(
+        "INSERT INTO orders (order_id, plan, status, amount_cents, credits_total, job_id, created_at, updated_at) "
+        "SELECT ?,?,'pending',?,?,?,?,? WHERE ? IS NULL OR ("
+        "EXISTS (SELECT 1 FROM jobs WHERE job_id=? AND paid_via IS NULL AND source_path IS NOT NULL) "
+        "AND NOT EXISTS (SELECT 1 FROM orders WHERE job_id=? AND plan='single_cover' AND status IN ('pending','paid')) "
+        "AND NOT EXISTS (SELECT 1 FROM job_claims WHERE job_id=? AND created_at>?))",
+        (order_id, plan, spec["amount_cents"], spec["credits"], bound, now, now, bound, bound, bound, bound,
+         now - CLAIM_STALE_SECONDS))
+    if cur.rowcount != 1:
+        raise BillingError("This cover already has an open or paid checkout. Finish that checkout, or retry after it "
+                           f"expires ({CHECKOUT_TTL_SECONDS // 60} minutes).", 409)
     price: Dict[str, Any] = {"currency": "usd", "unit_amount": spec["amount_cents"],
                              "product_data": {"name": spec["name"], "description": spec["description"]}}
     if spec["mode"] == "subscription":
@@ -370,6 +451,8 @@ def create_checkout(client: StripeClient, store: Store, plan: str, base_url: str
         "custom_text": {"submit": {"message": f"Your order key is {order_id}. Keep it: it re-downloads your files. "
                                               f"Terms: {base_url}/terms"}},
     }
+    if bound:
+        params["expires_at"] = now + CHECKOUT_TTL_SECONDS
     if spec["mode"] == "subscription":
         params["subscription_data"] = {"metadata": metadata}
     else:
@@ -382,6 +465,8 @@ def create_checkout(client: StripeClient, store: Store, plan: str, base_url: str
         raise
     url = session.get("url")
     if not isinstance(url, str) or not url.startswith("https://"):
+        store.execute("UPDATE orders SET status='failed', status_reason='checkout_url_missing', updated_at=? "
+                      "WHERE order_id=? AND status='pending'", (int(time.time()), order_id))
         raise BillingError("Stripe did not return a hosted checkout URL")
     store.execute("UPDATE orders SET stripe_session_id=?, livemode=?, updated_at=? WHERE order_id=?",
                   (session.get("id"), 1 if session.get("livemode") else 0, int(time.time()), order_id))
@@ -481,10 +566,16 @@ def handle_event(store: Store, event: Dict[str, Any]) -> Dict[str, Any]:
             pi = _ref(obj.get("payment_intent"))
             order = store.one("SELECT * FROM orders WHERE stripe_payment_intent=?", (pi,)) if pi else None
             if order:
-                full = int(obj.get("amount_refunded") or 0) >= int(obj.get("amount") or order["amount_cents"])
+                refunded = max(0, int(obj.get("amount_refunded") or 0))
+                full = refunded >= int(obj.get("amount") or order["amount_cents"])
                 status = "refunded" if full else order["status"]
-                store.execute("UPDATE orders SET status=?, status_reason=?, updated_at=? WHERE order_id=?",
-                              (status, "refunded" if full else "partial_refund", int(time.time()), order["order_id"]))
+                remaining = max(0, order["amount_cents"] - refunded)
+                # pro rata pack refund: only the paid fraction of credits stays spendable (used credits are kept)
+                cap = (remaining * PLANS["cover_pack_12"]["credits"] // order["amount_cents"]
+                       if order["plan"] == "cover_pack_12" and order["amount_cents"] > 0 else order["credits_total"])
+                store.execute("UPDATE orders SET status=?, credits_total=MAX(credits_used, MIN(credits_total, ?)), "
+                              "status_reason=?, updated_at=? WHERE order_id=?",
+                              (status, cap, "refunded" if full else "partial_refund", int(time.time()), order["order_id"]))
                 order_id = order["order_id"]
                 result = {"handled": True, "order_id": order_id, "status": status}
         elif etype in ("customer.subscription.deleted", "customer.subscription.updated"):

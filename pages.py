@@ -114,11 +114,11 @@ def shell(title: str, body: str, active: str = "", description: str = "", agent:
 COMMON_JS = r"""
 const $=s=>document.querySelector(s);
 const esc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function api(url,opts){const r=await fetch(url,opts);let b=null;try{b=await r.json()}catch(_){b={error:'HTTP '+r.status}}return {ok:r.ok,status:r.status,body:b}}
+async function api(url,opts){let r;try{r=await fetch(url,opts)}catch(_){return {ok:false,status:0,body:{error:'Network error. Check your connection and try again.'}}}let b=null;try{b=await r.json()}catch(_){b={error:'HTTP '+r.status}}return {ok:r.ok,status:r.status,body:b}}
 function badge(s){const m={pass:'green',warn:'amber',fail:'red',fixable:'amber',refused:'red',paid:'green',pending:'amber'};return '<span class="badge '+(m[s]||'gray')+'">'+esc(s)+'</span>'}
 function fmtIn(m){return m?esc(m.in.toFixed(4))+' in':''}
-async function checkout(plan,jobId,btn){if(btn)btn.disabled=true;const r=await api('/v1/checkout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan:plan,job_id:jobId||null})});
-if(r.ok&&r.body.checkout_url){location.href=r.body.checkout_url;return}if(btn)btn.disabled=false;alert(r.body.error||'Checkout unavailable')}
+async function checkout(plan,jobId,btn){if(btn)btn.disabled=true;let go=false;try{const r=await api('/v1/checkout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan:plan,job_id:jobId||null})});
+if(r.ok&&r.body.checkout_url){go=true;location.href=r.body.checkout_url;return}alert(r.body.error||'Checkout unavailable')}finally{if(btn&&!go)btn.disabled=false}}
 document.addEventListener('click',ev=>{const b=ev.target.closest('[data-plan]');if(b){ev.preventDefault();checkout(b.dataset.plan,b.dataset.job||null,b)}});
 """
 
@@ -149,10 +149,10 @@ def pricing_cells() -> str:
     tiers = [
         ("Free", "$0", "", ["KDP dimension calculator + SVG template", "Instant rejected-cover overlay diagnostic",
                             "Width, height, spine, DPI and safe-zone checks", "1 free search-term bleeder summary"],
-         '<a class="btn" href="#inspect">Check a cover</a>'),
+         '<a class="btn" href="/#inspect">Check a cover</a>'),
         ("Single cover", "$15", "", ["1 print-ready KDP cover PDF", "Exact MediaBox to the point", "Spine re-centred, bleed added",
                                      "Lossless re-download with your order key"],
-         '<a class="btn primary" href="#inspect">Inspect, then repair</a>'),
+         '<a class="btn primary" href="/#inspect">Inspect, then repair</a>'),
         ("12-Cover Formatter Pack", "$99", "", ["12 cover repairs ($8.25 each)", "Series, box sets, client work",
                                                 "Redeem with X-Order-Id or MCP", "Credits never expire"],
          '<button class="btn" type="button" data-plan="cover_pack_12">Buy 12-pack</button>'),
@@ -183,7 +183,7 @@ $('#calcout').innerHTML='<div class="kv"><div><small>FULL WIDTH</small><b>'+d.fu
 $('#calcbtn').addEventListener('click',calc);
 $('#inspectform').addEventListener('submit',async ev=>{ev.preventDefault();const f=$('#file').files[0];if(!f){alert('Choose a cover file');return}
 const fd=new FormData();fd.append('file',f);const s=spec('i');for(const k in s)fd.append(k,s[k]);const sp=$('#srcpages').value;if(sp)fd.append('source_page_count',sp);
-const b=$('#inspectbtn');b.disabled=true;b.textContent='Inspecting...';const r=await api('/v1/covers/inspect',{method:'POST',body:fd});b.disabled=false;b.textContent='Inspect cover (free)';
+const b=$('#inspectbtn');b.disabled=true;b.textContent='Inspecting...';let r;try{r=await api('/v1/covers/inspect',{method:'POST',body:fd})}finally{b.disabled=false;b.textContent='Inspect cover (free)'}
 if(!r.ok){$('#result').innerHTML='<div class="err">'+esc(r.body.error||'Error')+'</div>';return}render(r.body)});
 function render(d){const cls=d.status==='pass'?'ok':(d.status==='fixable'?'warn':'bad');
 const title=d.status==='pass'?'Matches KDP. Upload it as is.':(d.status==='fixable'?'Will be rejected as is. We can fix it.':'Not fixable automatically.');
@@ -203,7 +203,7 @@ $('#result').innerHTML='<div class="verdict '+cls+'"><div class="stat"><span cla
 '<div class="tablewrap"><table><tr><th>Check</th><th>Status</th><th>Detail</th></tr>'+rows+'</table></div>'+
 (d.warnings.length?'<div class="label" style="margin-top:18px"><span>Warnings</span></div><div class="term">'+d.warnings.map(esc).join('\n')+'</div>':'')+'<div id="delivery"></div>';
 const rb=$('#redeem');if(rb)rb.addEventListener('click',async()=>{const k=$('#orderkey').value.trim();if(!k)return;rb.disabled=true;
-const r=await api('/v1/covers/'+d.job_id+'/repair',{method:'POST',headers:{'X-Order-Id':k}});rb.disabled=false;
+let r;try{r=await api('/v1/covers/'+d.job_id+'/repair',{method:'POST',headers:{'X-Order-Id':k}})}finally{rb.disabled=false}
 $('#delivery').innerHTML=r.ok?'<div class="verdict ok"><span class="big">Print-ready PDF</span><a class="btn primary" href="'+esc(r.body.download_url)+'">Download cover PDF</a></div>':'<div class="err">'+esc(r.body.error)+'</div>'})}
 calc();
 """
@@ -260,7 +260,7 @@ $('#adsform').addEventListener('submit',async ev=>{ev.preventDefault();const f=$
 const fd=new FormData();fd.append('report',f);const bf=$('#bulk').files[0];if(bf)fd.append('bulk_file',bf);
 ['target_acos','min_clicks','list_price','royalty_per_sale','graduate_campaign_id','graduate_ad_group_id'].forEach(k=>{const v=$('#'+k).value;if(v)fd.append(k,v)});
 const h={};const key=$('#adskey').value.trim();if(key)h['X-Order-Id']=key;const b=$('#adsbtn');b.disabled=true;
-const r=await api('/v1/ads/analyze',{method:'POST',body:fd,headers:h});b.disabled=false;
+let r;try{r=await api('/v1/ads/analyze',{method:'POST',body:fd,headers:h})}finally{b.disabled=false}
 if(!r.ok){$('#adsout').innerHTML='<div class="verdict bad"><span class="big">'+esc(r.body.error||'Error')+'</span><button class="btn primary" data-plan="ads_pro_monthly">Start Pro: $29/mo</button></div>';return}
 const d=r.body;const s=d.summary;const cur=esc(s.currency);
 let html='<div class="kv"><div><small>SPEND</small><b>'+cur+' '+s.totals.spend.toFixed(2)+'</b><small>'+s.search_terms+' search terms</small></div>'+
@@ -307,7 +307,7 @@ def ads_page() -> str:
 <div class="cell"><h3>Wasted spend</h3><p class="note">10+ clicks, 0 orders and no Kindle Unlimited page reads: negative exact in that ad group (negative ASIN for product terms).</p></div>
 <div class="cell"><h3>KENP protected</h3><p class="note">Zero orders but KENP reads means KU readers are borrowing. We flag these for review instead of negating them.</p></div>
 <div class="cell"><h3>Bleeders</h3><p class="note">ACOS above target: bid x target / ACOS, never below 0.50x per pass, from your real current bid when the bulk file is attached.</p></div>
-<div class="cell"><h3>Graduations</h3><p class="note">2+ orders under target ACOS from broad, phrase or auto: an exact keyword in your destination ad group plus a negative exact at the source.</p></div>
+<div class="cell"><h3>Graduations</h3><p class="note">2+ orders under target ACOS from broad, phrase or auto: an exact keyword in your destination ad group. The isolating negative exact at the source goes to the review sheet until the new keyword is serving.</p></div>
 </div></div></section>
 <section id="pricing"><div class="wrap"><div class="eyebrow"><b>03</b> / pricing</div><h2>First summary free.</h2>
 <div class="grid g4" style="margin-top:26px">{pricing_cells()}</div></div></section>"""

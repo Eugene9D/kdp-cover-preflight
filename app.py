@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 import amazon_bulksheet as ads
 import billing
@@ -228,7 +229,8 @@ async def inspect(request: Request, file: UploadFile = File(...), trim_w: float 
     params = {"trim_w": trim_w, "trim_h": trim_h, "page_count": page_count, "paper_type": paper_type,
               "source_has_bleed": source_has_bleed, "source_page_count": source_page_count,
               "source_paper_type": source_paper_type}
-    report = service.inspect_and_store(request.app.state.store, data, file.filename or "cover", params)
+    report = await run_in_threadpool(service.inspect_and_store, request.app.state.store, data, file.filename or "cover",
+                                     params)
     track(request, "cover_inspect", {"status": report["status"], "kind": report["source"]["kind"]})
     return report
 
@@ -284,9 +286,9 @@ async def ads_analyze(request: Request, report: UploadFile = File(...), bulk_fil
     if bulk_file is not None and bulk_file.filename:
         options["bulk_bytes"] = await read_upload(bulk_file, ads.MAX_INPUT_BYTES, "bulk file")
         options["bulk_filename"] = bulk_file.filename
-    out = service.run_ads(request.app.state.store, data, report.filename or "report", options, visitor(request),
-                          request.headers.get("x-order-id"), request.headers.get("x-payment-txhash"),
-                          request.headers.get("x-payment-solana-signature"), request.app.state.x402_verifier)
+    out = await run_in_threadpool(service.run_ads, request.app.state.store, data, report.filename or "report", options,
+                                  visitor(request), request.headers.get("x-order-id"), request.headers.get("x-payment-txhash"),
+                                  request.headers.get("x-payment-solana-signature"), request.app.state.x402_verifier)
     track(request, "ads_analyze", {"tier": out["tier"]})
     return out
 
@@ -321,8 +323,8 @@ async def checkout(request: Request):
         return err(400, "Body must be JSON: {\"plan\": \"single_cover\", \"job_id\": \"job_...\"}")
     if not isinstance(body, dict):
         return err(400, "Body must be a JSON object")
-    out = billing.create_checkout(request.app.state.stripe, request.app.state.store, str(body.get("plan", "")),
-                                  service.BASE_URL, body.get("job_id"))
+    out = await run_in_threadpool(billing.create_checkout, request.app.state.stripe, request.app.state.store,
+                                  str(body.get("plan", "")), service.BASE_URL, body.get("job_id"))
     track(request, "checkout_created", {"plan": out["plan"]})
     return out
 
@@ -341,7 +343,7 @@ async def webhook(request: Request):
         event = json.loads(payload)
     except ValueError:
         return err(400, "Invalid JSON")
-    out = billing.handle_event(request.app.state.store, event)
+    out = await run_in_threadpool(billing.handle_event, request.app.state.store, event)
     result = out.get("result") or {}
     if result.get("handled") and result.get("status") == "paid" and result.get("changed"):
         track(request, "order_paid", {"plan": result.get("plan")})
@@ -381,7 +383,8 @@ async def mcp(request: Request):
         message = json.loads(await request.body())
     except ValueError:
         return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, status_code=400)
-    status, body = mcp_server.handle(request.app.state.store, message, visitor(request), request.app.state.x402_verifier)
+    status, body = await run_in_threadpool(mcp_server.handle, request.app.state.store, message, visitor(request),
+                                           request.app.state.x402_verifier)
     if isinstance(message, dict) and message.get("method") == "tools/call":
         track(request, "mcp_tool", {"tool": (message.get("params") or {}).get("name")})
     headers = {"MCP-Protocol-Version": mcp_server.PROTOCOL_VERSION}

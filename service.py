@@ -13,7 +13,7 @@ import billing
 import cover_engine as ce
 
 VERSION = "1.0.0"
-BASE_URL = os.environ.get("PUBLIC_BASE_URL", "https://kdp.playrockets.com").rstrip("/")
+BASE_URL = os.environ.get("PUBLIC_BASE_URL", "https://coverfix.agentcartfix.com").rstrip("/")
 BRAND = "KDP CoverFix"
 COVER_PARAM_KEYS = ("trim_w", "trim_h", "page_count", "paper_type", "source_has_bleed", "source_page_count",
                     "source_paper_type")
@@ -24,8 +24,8 @@ def _ext(kind: str) -> str:
 
 
 def cover_offer(report: Dict[str, Any], job_id: str, base: str = BASE_URL) -> Dict[str, Any]:
-    if not report["fixable"]:
-        return {"for_sale": False, "why": report["refusal_reasons"],
+    if not report["fixable"] or ce.stored_report_refusals(report):
+        return {"for_sale": False, "why": report["refusal_reasons"] or ce.stored_report_refusals(report),
                 "message": "We do not sell repairs that would print badly. Fix the source and inspect again (free)."}
     if not report["fix_needed"]:
         return {"for_sale": False, "why": ["Your cover already matches the KDP template."],
@@ -109,14 +109,31 @@ def pay_and_repair(store: billing.Store, job_id: str, order_id: Optional[str], b
         raise billing.BillingError("Not repairable: " + " ".join(report.get("refusal_reasons", [])), 422)
     if not report.get("fix_needed", True):
         raise billing.BillingError("This cover already matches KDP; nothing to repair.", 409)
+    stale = ce.stored_report_refusals(report)
+    if stale and not job["paid_via"]:
+        raise billing.BillingError("Not repairable: " + " ".join(stale), 422)
     paid = None
     if job["paid_via"]:
         paid = {"rail": job["paid_via"], "already_paid": True}
-    elif order_id:
-        paid = {"rail": "order", **billing.redeem_cover_credit(store, order_id, job_id)}
-    elif base_tx or solana_sig:
-        paid = billing.verify_x402(store, "cover_repair", base_tx, solana_sig, job_id, verifier)
-        store.update_job(job_id, paid_via="x402")
+    elif order_id or base_tx or solana_sig:
+        if not job["source_path"] or not Path(job["source_path"]).is_file():
+            raise billing.BillingError("The source upload has passed its retention window. Inspect the cover again (free).", 410)
+        bound = store.one("SELECT order_id FROM orders WHERE job_id=? AND plan='single_cover' AND status='paid' "
+                          "ORDER BY paid_at LIMIT 1", (job_id,))
+        if bound:  # a paid $15 order already covers this job: deliver through it, never charge twice
+            order_id, base_tx, solana_sig = bound["order_id"], None, None
+        token = billing.claim_job(store, job_id, "order" if order_id else "x402", order_id)
+        try:
+            job = store.job(job_id)
+            if job["paid_via"]:
+                paid = {"rail": job["paid_via"], "already_paid": True}
+            elif order_id:
+                paid = {"rail": "order", **billing.redeem_cover_credit(store, order_id, job_id)}
+            else:
+                paid = billing.verify_x402(store, "cover_repair", base_tx, solana_sig, job_id, verifier)
+                store.update_job(job_id, paid_via="x402")
+        finally:
+            billing.release_job_claim(store, job_id, token)
     if paid is None:
         challenge = billing.x402_challenge(BASE_URL, f"/v1/covers/{job_id}/repair",
                                            "One KDP print-ready paperback cover PDF repair", "Payment required to repair")
@@ -139,8 +156,9 @@ def order_view(client: billing.StripeClient, store: billing.Store, order_id: str
     out["order_url"] = f"{BASE_URL}/order/{order_id}"
     if delivery_error:
         out["delivery_error"] = delivery_error
+    bound_job = order["job_id"] if order["plan"] == "single_cover" else None
     jobs = store.all("SELECT job_id, kind, status, source_name, output_sha256 FROM jobs WHERE order_id=? "
-                     "ORDER BY created_at", (order_id,))
+                     "OR (job_id=? AND paid_via IS NOT NULL) ORDER BY created_at", (order_id, bound_job))
     deliveries = []
     for j in jobs:
         if j["kind"] != "cover" or order["status"] != "paid":

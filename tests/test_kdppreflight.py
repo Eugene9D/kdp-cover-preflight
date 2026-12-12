@@ -114,7 +114,7 @@ def paid_session(sid, order_id, plan, amount=None):
     spec = billing.PLANS[plan]
     return {"id": sid, "object": "checkout.session", "status": "complete", "payment_status": "paid",
             "amount_total": amount if amount is not None else spec["amount_cents"], "currency": "usd", "livemode": False,
-            "client_reference_id": order_id, "payment_intent": f"pi_test_{order_id[-8:]}",
+            "client_reference_id": order_id, "payment_intent": "pi_test_" + order_id[-8:].replace("-", "_"),
             "subscription": "sub_test_123456" if spec["mode"] == "subscription" else None, "customer": "cus_test_123456",
             "metadata": {"service": "kdppreflight", "plan": plan, "order_id": order_id}}
 
@@ -299,11 +299,15 @@ def test_ads_flags_and_bulk_rows():
     assert s["counts"]["wasted"] == 3 and s["counts"]["kenp_protected"] == 1
     assert s["counts"]["graduates"] == 1 and s["counts"]["bleeders"] == 2
     assert s["wasted_spend"] == pytest.approx(14.64 + 7.15 + 5.76)
-    assert s["rows_needing_ids"] == 0 and s["rows_ready_to_upload"] == 7
+    # the graduate's isolation negative waits in the review sheet until the new exact keyword is serving (E4)
+    assert s["rows_needing_ids"] == 1 and s["rows_ready_to_upload"] == 6
     rows = list(__import__("csv").DictReader(io.StringIO(r["bulk_csv"])))
     assert list(rows[0].keys()) == ab.BULK_COLUMNS
     negs = [x for x in rows if x["Entity"] == "Negative keyword"]
-    assert {x["Keyword Text"] for x in negs} == {"free kindle books", "cheap thriller novel", "psychological thriller books"}
+    assert {x["Keyword Text"] for x in negs} == {"free kindle books", "cheap thriller novel"}
+    review = list(__import__("csv").DictReader(io.StringIO(r["review_csv"])))
+    assert [(x["Keyword Text"], x["Missing (delete before upload)"]) for x in review] == [
+        ("psychological thriller books", "Confirm destination is serving")]
     assert all(x["Match Type"] == "negativeExact" and x["Campaign ID"] and x["Ad Group ID"] for x in negs)
     asin = [x for x in rows if x["Entity"] == "Negative product targeting"]
     assert asin and asin[0]["Product Targeting Expression"] == 'asin="B0ABC12345"'
@@ -642,3 +646,235 @@ def test_generated_outputs_are_dash_free():
     assert not any(d in json.dumps(r, ensure_ascii=False) for d in DASHES)
     a = _analyze(target_acos=35)
     assert not any(d in json.dumps(a, ensure_ascii=False) for d in DASHES)
+
+
+# --------------------------------------------------------------------------- red-team regressions (E1 to E5)
+def _multi_page(data, extra=1):
+    r = PdfReader(io.BytesIO(data))
+    w = PdfWriter()
+    w.add_page(r.pages[0])
+    for _ in range(extra):
+        w.add_blank_page(72, 72)
+    out = io.BytesIO()
+    w.write(out)
+    return out.getvalue()
+
+
+def test_e1_multi_page_pdf_is_refused_never_truncated():
+    src = _multi_page(make_cover_pdf(pages=200))
+    r = ce.inspect_cover(src, "two.pdf", 6, 9, 240)
+    assert r["status"] == "refused" and not r["fixable"]
+    assert any(c["id"] == "single_page" and c["status"] == "fail" for c in r["checks"])
+    with pytest.raises(ce.CoverError) as exc:
+        ce.repair_cover(src, "two.pdf", 6, 9, 240)
+    assert exc.value.status == 422
+
+
+def test_e1_scan_errors_fail_closed(monkeypatch):
+    def boom(*a, **k):
+        raise ValueError("broken content stream")
+    monkeypatch.setattr(ce, "_pdf_images", boom)
+    r = ce.inspect_cover(make_cover_pdf(pages=200), "bad.pdf", 6, 9, 240)
+    assert r["status"] == "refused" and not r["fixable"] and r["source"]["image_scan_error"] == "ValueError"
+    assert {c["id"]: c["status"] for c in r["checks"]}["resolution"] == "fail"
+    assert any(c["id"] == "inspection" and c["status"] == "fail" for c in r["checks"])
+    with pytest.raises(ce.CoverError) as exc:
+        ce.repair_cover(make_cover_pdf(pages=200), "bad.pdf", 6, 9, 240)
+    assert exc.value.status == 422
+    monkeypatch.undo()
+    monkeypatch.setattr(ce, "_pdf_text_runs", boom)
+    r = ce.inspect_cover(make_cover_pdf(pages=240), "bad.pdf", 6, 9, 240)
+    assert r["status"] == "refused" and "text_scan_error" in r["source"]
+
+
+def test_e1_safe_zone_fail_is_refused_but_clean_shift_still_repairs():
+    texts = [("ISBN BLOCK", 4.3, 0.6), ("MY GREAT TITLE", 8.0, 7.0)]
+    r = ce.inspect_cover(make_cover_pdf(pages=200, texts=texts), "z.pdf", 6, 9, 240)
+    assert r["status"] == "refused" and any(c["id"] == "safe_zone" and c["status"] == "fail" for c in r["checks"])
+    ok = ce.inspect_cover(make_cover_pdf(pages=200), "ok.pdf", 6, 9, 240)
+    assert ok["status"] == "fixable"
+    pdf, receipt = ce.repair_cover(make_cover_pdf(pages=200), "ok.pdf", 6, 9, 240)
+    assert receipt["verification"]["ok"] and len(PdfReader(io.BytesIO(pdf)).pages) == 1
+
+
+class ExpiringStripe(FakeStripe):
+    """Sessions stay open (unpaid) until expired; the expired ones report status=expired."""
+
+    def __init__(self):
+        super().__init__()
+        self.expired = set()
+
+    def __call__(self, method, url, headers, body):
+        if method == "GET" and "/v1/checkout/sessions/" in url:
+            sid = url.rsplit("/", 1)[-1]
+            status = "expired" if sid in self.expired else "open"
+            return 200, json.dumps({"id": sid, "status": status, "payment_status": "unpaid"})
+        return super().__call__(method, url, headers, body)
+
+
+def test_e2_duplicate_single_checkout_conflicts_until_expired(client):
+    fake = ExpiringStripe()
+    app_module.app.state.stripe = billing.StripeClient(api_key="sk_test_" + "x" * 24, http=fake)
+    job = inspect_upload(client, make_cover_pdf(pages=200)).json()["job_id"]
+    first = client.post("/v1/checkout", json={"plan": "single_cover", "job_id": job})
+    assert first.status_code == 200
+    assert "expires_at" in fake.sessions[first.json()["checkout_session_id"]]
+    dup = client.post("/v1/checkout", json={"plan": "single_cover", "job_id": job})
+    assert dup.status_code == 409
+    # pack credits and x402 cannot pay for the same cover while its $15 checkout is open
+    app_module.app.state.x402_verifier = ok_verifier
+    assert client.post(f"/v1/covers/{job}/repair", headers={"X-Payment-TxHash": "0x" + "a1" * 32}).status_code == 409
+    store = app_module.app.state.store
+    assert store.one("SELECT COUNT(*) n FROM x402_payments")["n"] == 0
+    # once Stripe reports the session expired, a new checkout can start
+    fake.expired.add(first.json()["checkout_session_id"])
+    second = client.post("/v1/checkout", json={"plan": "single_cover", "job_id": job})
+    assert second.status_code == 200
+    assert store.one("SELECT status FROM orders WHERE order_id=?", (first.json()["order_id"],))["status"] == "expired"
+
+
+def test_e2_checkout_refused_for_paid_or_missing_source_job(client):
+    app_module.app.state.stripe = billing.StripeClient(api_key="sk_test_" + "x" * 24, http=FakeStripe())
+    app_module.app.state.x402_verifier = ok_verifier
+    job = inspect_upload(client, make_cover_pdf(pages=200)).json()["job_id"]
+    assert client.post(f"/v1/covers/{job}/repair", headers={"X-Payment-TxHash": "0x" + "b2" * 32}).status_code == 200
+    assert client.post("/v1/checkout", json={"plan": "single_cover", "job_id": job}).status_code == 409
+    store = app_module.app.state.store
+    gone = inspect_upload(client, make_cover_pdf(pages=210)).json()["job_id"]
+    Path(store.job(gone)["source_path"]).unlink()
+    assert client.post("/v1/checkout", json={"plan": "single_cover", "job_id": gone}).status_code == 410
+    r = client.post(f"/v1/covers/{gone}/repair", headers={"X-Payment-TxHash": "0x" + "c3" * 32})
+    assert r.status_code == 410
+    assert not store.one("SELECT 1 FROM x402_payments WHERE tx_ref=?", ("0x" + "c3" * 32,))
+
+
+def test_e2_paid_single_order_is_reused_not_charged_twice(client):
+    fake = FakeStripe()
+    app_module.app.state.stripe = billing.StripeClient(api_key="sk_test_" + "x" * 24, http=fake)
+    job = inspect_upload(client, make_cover_pdf(pages=200)).json()["job_id"]
+    co = client.post("/v1/checkout", json={"plan": "single_cover", "job_id": job}).json()
+    signed_post(client, {"id": "evt_test_single_reuse1", "type": "checkout.session.completed",
+                         "data": {"object": paid_session(co["checkout_session_id"], co["order_id"], "single_cover")}})
+    app_module.app.state.x402_verifier = ok_verifier
+    r = client.post(f"/v1/covers/{job}/repair", headers={"X-Payment-TxHash": "0x" + "d4" * 32})
+    assert r.status_code == 200 and r.json()["paid"]["rail"] == "order"
+    assert not app_module.app.state.store.one("SELECT 1 FROM x402_payments")
+    o = client.get(f"/v1/orders/{co['order_id']}").json()
+    assert len(o["deliveries"]) == 1 and o["deliveries"][0]["job_id"] == job
+
+
+def test_e2_concurrent_claim_on_same_job_conflicts(client):
+    store = app_module.app.state.store
+    job = inspect_upload(client, make_cover_pdf(pages=200)).json()["job_id"]
+    token = billing.claim_job(store, job, "x402")
+    with pytest.raises(billing.BillingError) as exc:
+        billing.claim_job(store, job, "order")
+    assert exc.value.status == 409
+    billing.release_job_claim(store, job, token)
+    billing.release_job_claim(store, job, billing.claim_job(store, job, "order"))
+
+
+def test_e3_partial_pack_refund_caps_spendable_credits(client):
+    fake = FakeStripe()
+    app_module.app.state.stripe = billing.StripeClient(api_key="sk_test_" + "x" * 24, http=fake)
+    co = client.post("/v1/checkout", json={"plan": "cover_pack_12"}).json()
+    session = paid_session(co["checkout_session_id"], co["order_id"], "cover_pack_12")
+    signed_post(client, {"id": "evt_test_pack_refund1", "type": "checkout.session.completed", "data": {"object": session}})
+    key = co["order_id"]
+    for pages in (200, 210, 220):
+        j = inspect_upload(client, make_cover_pdf(pages=pages)).json()["job_id"]
+        assert client.post(f"/v1/covers/{j}/repair", headers={"X-Order-Id": key}).status_code == 200
+    # refund half: 4950 of 9900 cents left pays for 6 credits; 3 are already used
+    half = {"id": "evt_test_pack_refund2", "type": "charge.refunded",
+            "data": {"object": {"payment_intent": session["payment_intent"], "amount": 9900, "amount_refunded": 4950}}}
+    assert signed_post(client, half).json()["result"]["status"] == "paid"
+    o = client.get(f"/v1/orders/{key}").json()
+    assert o["credits_total"] == 6 and o["credits_used"] == 3 and o["credits_remaining"] == 3
+    # refunding further never drops below credits already used
+    more = {"id": "evt_test_pack_refund3", "type": "charge.refunded",
+            "data": {"object": {"payment_intent": session["payment_intent"], "amount": 9900, "amount_refunded": 9000}}}
+    signed_post(client, more)
+    o = client.get(f"/v1/orders/{key}").json()
+    assert o["credits_total"] == 3 and o["credits_remaining"] == 0
+    j = inspect_upload(client, make_cover_pdf(pages=230)).json()["job_id"]
+    assert client.post(f"/v1/covers/{j}/repair", headers={"X-Order-Id": key}).status_code == 402
+
+
+def test_e4_isolation_negative_never_ready_and_skipped_in_same_group():
+    r = _analyze(target_acos=35, bulk_bytes=(FIX / "bulk_file.csv").read_bytes(),
+                 graduate_campaign_id="111111111", graduate_ad_group_id="222222222")
+    grad = [a for a in r["actions"] if a["kind"] == "graduate_exact"]
+    assert grad and grad[0]["ready"] and grad[0]["row"]["Ad Group ID"] == "222222222"
+    term = grad[0]["row"]["Keyword Text"]
+    assert not [a for a in r["actions"] if a["kind"] == "negative_exact" and a["row"]["Keyword Text"] == term]
+    no_ids = _analyze(target_acos=35)
+    iso = [a for a in no_ids["actions"] if "Isolate" in a["reason"]]
+    assert iso and all(not a["ready"] and "Confirm destination is serving" in a["needs"] for a in iso)
+    assert all(a["row"]["Keyword Text"] not in no_ids["bulk_csv"] for a in iso)
+
+
+def _sheet_xlsx(sheet_rows_xml):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                   'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+                   '<sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   '<Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                   f"<sheetData>{sheet_rows_xml}</sheetData></worksheet>")
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("ref,status", [("AAAA1", 422), ("ZZZ1", 422), ("Aé1", 422)])
+def test_e5_xlsx_rejects_bad_or_too_wide_columns(ref, status):
+    data = _sheet_xlsx(f'<row r="1"><c r="{ref}"><v>1</v></c></row>')
+    with pytest.raises(ab.AdsError) as exc:
+        ab.read_table(data, "x.xlsx")
+    assert exc.value.status == status
+
+
+def test_e5_xlsx_sparse_cell_budget():
+    rows = "".join(f'<row r="{i}"><c r="XFD{i}"><v>1</v></c></row>' for i in range(1, 200))
+    t0 = time.time()
+    with pytest.raises(ab.AdsError) as exc:
+        ab.read_table(_sheet_xlsx(rows), "x.xlsx")
+    assert exc.value.status == 413 and time.time() - t0 < 10
+
+
+def test_mcp_repair_accepts_existing_job_id_for_single_order(client):
+    fake = FakeStripe()
+    app_module.app.state.stripe = billing.StripeClient(api_key="sk_test_" + "x" * 24, http=fake)
+    job = inspect_upload(client, make_cover_pdf(pages=200)).json()["job_id"]
+    co = client.post("/v1/checkout", json={"plan": "single_cover", "job_id": job}).json()
+    signed_post(client, {"id": "evt_test_mcp_single01", "type": "checkout.session.completed",
+                         "data": {"object": paid_session(co["checkout_session_id"], co["order_id"], "single_cover")}})
+    rep = rpc(client, "tools/call", {"name": "repair_kdp_cover_pdf",
+                                     "arguments": {"job_id": job, "order_id": co["order_id"]}}).json()["result"]
+    assert rep["isError"] is False and rep["structuredContent"]["job_id"] == job
+    assert base64.b64decode(rep["structuredContent"]["pdf_base64"]).startswith(b"%PDF")
+    missing = rpc(client, "tools/call", {"name": "repair_kdp_cover_pdf",
+                                         "arguments": {"job_id": "job_" + "q" * 24}}).json()["result"]
+    assert missing["isError"] is True
+
+
+def test_pages_links_and_button_restore(client):
+    ads_html = client.get("/ads").text
+    assert 'href="#inspect"' not in ads_html and 'href="/#inspect"' in ads_html
+    home = client.get("/").text
+    assert "finally{b.disabled=false" in home and "Network error" in home
+
+
+def test_e1_legacy_stored_report_is_not_charged(client):
+    """A job stored by an older engine (fixable=True on a multi-page PDF) must refuse before any payment."""
+    store = app_module.app.state.store
+    job = inspect_upload(client, make_cover_pdf(pages=200)).json()["job_id"]
+    report = json.loads(store.job(job)["report_json"])
+    report["source"]["page_count"] = 3
+    store.update_job(job, report_json=json.dumps(report))
+    app_module.app.state.x402_verifier = ok_verifier
+    r = client.post(f"/v1/covers/{job}/repair", headers={"X-Payment-TxHash": "0x" + "e5" * 32})
+    assert r.status_code == 422 and not store.one("SELECT 1 FROM x402_payments")
+    assert client.get(f"/v1/jobs/{job}").json()["offer"]["for_sale"] is False
+    app_module.app.state.stripe = billing.StripeClient(api_key="sk_test_" + "x" * 24, http=FakeStripe())
+    assert client.post("/v1/checkout", json={"plan": "single_cover", "job_id": job}).status_code == 422

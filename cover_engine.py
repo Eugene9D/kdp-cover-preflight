@@ -657,6 +657,14 @@ def _inspect(src: SourceCover, dims: Dict[str, Any], source_has_bleed: Optional[
         if src.details.get("page_count", 1) > 1:
             checks.append(_check("single_page", "fail", f"The PDF has {src.details['page_count']} pages. KDP needs the "
                                  "cover as one single page (back, spine and front together). Page 1 was inspected."))
+            refusals.append(f"The PDF has {src.details['page_count']} pages. Export the cover as one single page "
+                            "(back, spine and front together); a repair would drop pages 2 onward.")
+        scan_errors = [k for k in ("image_scan_error", "text_scan_error") if src.details.get(k)]
+        if scan_errors:
+            checks.append(_check("inspection", "fail", "Part of the PDF could not be read ("
+                                 + ", ".join(f"{k}={src.details[k]}" for k in scan_errors)
+                                 + "), so resolution and text checks are incomplete."))
+            refusals.append("Incomplete PDF inspection: some content could not be read. Re-export the PDF and retry.")
         boxes = src.details.get("boxes", {})
         media, crop = boxes.get("mediabox", {}).get("pt"), boxes.get("cropbox", {}).get("pt")
         if media and crop and media != crop:
@@ -691,7 +699,9 @@ def _inspect(src: SourceCover, dims: Dict[str, Any], source_has_bleed: Optional[
         if low_small:
             warnings.append(f"{len(low_small)} small placed image(s) are under {int(MIN_FIX_DPI)} DPI (logo or author "
                             "photo); they may print soft.")
-    if eff_dpi is None:
+    if eff_dpi is None and src.kind == "pdf" and src.details.get("image_scan_error"):
+        checks.append(_check("resolution", "fail", "Placed images could not be read, so resolution is unknown."))
+    elif eff_dpi is None:
         checks.append(_check("resolution", "pass", "Vector artwork (no full-page raster image): prints sharp at any size."))
     elif eff_dpi < MIN_FIX_DPI:
         checks.append(_check("resolution", "fail", f"Effective resolution at KDP size is {eff_dpi:.0f} DPI "
@@ -734,6 +744,9 @@ def _inspect(src: SourceCover, dims: Dict[str, Any], source_has_bleed: Optional[
         worst = "fail" if any(i["severity"] == "fail" for i in safe["issues"]) else (
             "warn" if safe["issues"] else "pass")
         checks.append(_check("safe_zone", worst, f"{len(safe['text_runs'])} text runs checked; {len(safe['issues'])} issue(s)."))
+        if worst == "fail":
+            refusals.append("Text sits in the barcode area, past the trim line or on a spine too thin for text. "
+                            "Resizing cannot move text; fix it in your design file and retry.")
 
     fixable = not refusals
     fix_needed = not matches or not layout.has_bleed
@@ -771,6 +784,20 @@ def _inspect(src: SourceCover, dims: Dict[str, Any], source_has_bleed: Optional[
     if include_svg:
         report["overlay_svg"] = render_overlay_svg(src, dims, layout, safe["issues"])
     return report, layout
+
+
+def stored_report_refusals(report: Dict[str, Any]) -> List[str]:
+    """Re-apply the fail-closed gates to a stored report (jobs inspected by an older engine may predate them)."""
+    src = report.get("source") or {}
+    out: List[str] = []
+    if src.get("kind") == "pdf" and int(src.get("page_count") or 1) > 1:
+        out.append("The PDF has more than one page. Export the cover as one single page.")
+    if src.get("image_scan_error") or src.get("text_scan_error"):
+        out.append("Incomplete PDF inspection: some content could not be read. Re-export the PDF and retry.")
+    if any(c.get("id") in ("single_page", "safe_zone", "inspection") and c.get("status") == "fail"
+           for c in report.get("checks") or []):
+        out.append("A blocking check failed. Fix the source and inspect again (free).")
+    return out
 
 
 def _inside(r: Dict[str, float], x0: float, y0: float, x1: float, y1: float) -> bool:
@@ -1003,6 +1030,8 @@ def _repair_pdf(src: SourceCover, dims: Dict[str, Any], layout: Layout) -> bytes
     reader = PdfReader(io.BytesIO(src.data), strict=False)
     if reader.is_encrypted:
         reader.decrypt("")
+    if len(reader.pages) != 1:
+        raise CoverError("Not repairable: the PDF must be a single page cover.", 422)
     writer = PdfWriter()
     page = writer.add_page(reader.pages[0])
     rotation = int(page.get("/Rotate", 0) or 0) % 360

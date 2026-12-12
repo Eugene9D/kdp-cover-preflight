@@ -28,6 +28,9 @@ from xml.etree import ElementTree as ET
 ENGINE_VERSION = "kdp-ads-bulksheet/1.0.0"
 MAX_INPUT_BYTES = 15 * 1024 * 1024
 MAX_ROWS = 200_000
+MAX_XLSX_COLUMNS = 16_384            # Excel's own limit (column XFD)
+MAX_XLSX_CELLS = 2_000_000           # aggregate expanded cell budget per sheet (sparse XLSX memory bomb guard)
+XLSX_REF_RE = re.compile(r"[A-Z]{1,3}[0-9]{0,7}")
 MIN_BID = Decimal("0.02")
 DEFAULT_TARGET_ACOS = 0.30
 AUTO_TARGETS = {"close-match", "loose-match", "substitutes", "complements", "*"}
@@ -125,11 +128,14 @@ def _xlsx_rows(data: bytes, prefer_sheet: Optional[str] = None) -> List[List[str
     except (zipfile.BadZipFile, KeyError, ET.ParseError) as exc:
         raise AdsError(f"Could not read the XLSX file ({type(exc).__name__})") from None
     rows: List[List[str]] = []
+    budget = MAX_XLSX_CELLS
     for row in root.iter(f"{{{ns['m']}}}row"):
         cells: Dict[int, str] = {}
         for c in row.findall("m:c", ns):
-            ref = c.get("r") or ""
+            ref = (c.get("r") or "").strip()
             letters = "".join(ch for ch in ref if ch.isalpha())
+            if ref and not XLSX_REF_RE.fullmatch(ref.upper()):
+                raise AdsError(f"Invalid XLSX cell reference {ref[:16]!r}", 422)
             idx = 0
             for ch in letters:
                 idx = idx * 26 + (ord(ch.upper()) - 64)
@@ -145,6 +151,11 @@ def _xlsx_rows(data: bytes, prefer_sheet: Optional[str] = None) -> List[List[str
             cells[idx] = val
         if cells:
             width = max(cells) + 1
+            budget -= width
+            if width > MAX_XLSX_COLUMNS:
+                raise AdsError(f"The sheet is wider than {MAX_XLSX_COLUMNS} columns; export a CSV instead", 422)
+            if budget < 0:
+                raise AdsError("The sheet is too large to analyze. Split the report by date range or export a CSV.", 413)
             rows.append([cells.get(i, "") for i in range(width)])
         if len(rows) > MAX_ROWS:
             raise AdsError(f"More than {MAX_ROWS} rows; split the report by date range", 413)
@@ -432,7 +443,15 @@ def analyze(report_bytes: bytes, filename: str = "", target_acos: Any = None, mi
             actions.append({"kind": "graduate_exact", "row": row, "ready": bool(dest_c and dest_ag),
                             "reason": f"Graduate winner: {int(rec['orders'])} orders at {acos * 100:.1f}% ACOS",
                             "needs": [] if dest_c and dest_ag else ["graduate_campaign_id", "graduate_ad_group_id"]})
-            actions.append(_negative_row(rec, cid, agid, False, "Isolate graduated term (negative exact in source ad group)"))
+            # Isolation negative is never upload-ready: negating the source before the new exact keyword is live
+            # (or inside the very ad group that receives it) would switch off a profitable term.
+            if dest_c and dest_ag and (dest_c, dest_ag) == (cid, agid):
+                continue
+            neg = _negative_row(rec, cid, agid, False,
+                                "Isolate graduated term only after confirming the new exact keyword is live")
+            neg["ready"] = False
+            neg["needs"].append("Confirm destination is serving")
+            actions.append(neg)
 
     # 2) keyword / target level: bid changes
     kw: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}

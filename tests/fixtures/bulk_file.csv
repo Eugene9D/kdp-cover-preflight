@@ -1,0 +1,9 @@
+Product,Entity,Operation,Campaign ID,Ad Group ID,Portfolio ID,Ad ID,Keyword ID,Product Targeting ID,Campaign Name,Ad Group Name,Campaign Name (Informational only),Ad Group Name (Informational only),State,Targeting Type,Bid,Keyword Text,Match Type,Product Targeting Expression
+Sponsored Products,Campaign,,111111111,,,,,,Thriller Auto,,Thriller Auto,,enabled,AUTO,,,,
+Sponsored Products,Ad Group,,111111111,222222222,,,,,,Auto Group,Thriller Auto,Auto Group,enabled,,,,,
+Sponsored Products,Product Targeting,,111111111,222222222,,,,444444441,,,Thriller Auto,Auto Group,enabled,,0.75,,,close-match
+Sponsored Products,Campaign,,333333333,,,,,,Thriller Manual,,Thriller Manual,,enabled,MANUAL,,,,
+Sponsored Products,Ad Group,,333333333,555555551,,,,,,Broad Group,Thriller Manual,Broad Group,enabled,,,,,
+Sponsored Products,Ad Group,,333333333,555555552,,,,,,Exact Group,Thriller Manual,Exact Group,enabled,,,,,
+Sponsored Products,Keyword,,333333333,555555552,,,666666661,,,,Thriller Manual,Exact Group,enabled,,1.20,domestic thriller,exact,
+Sponsored Products,Keyword,,333333333,555555551,,,666666662,,,,Thriller Manual,Broad Group,enabled,,0.80,thriller novel,broad,

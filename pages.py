@@ -11,6 +11,7 @@ from typing import Any, Dict, List
 import billing
 import cover_engine as ce
 import mcp_server
+import seo_guides
 import service
 
 BASE = service.BASE_URL
@@ -89,17 +90,29 @@ nav.links{display:none}.kv>div{border-right:0;border-bottom:1px solid var(--line
 
 
 def shell(title: str, body: str, active: str = "", description: str = "", agent: bool = False, scripts: str = "",
-          noindex: bool = False) -> str:
+          noindex: bool = False, canonical_path: str = "/") -> str:
     desc = description or ("Check and fix Amazon KDP paperback covers to the exact point: spine width, bleed, safe zone "
                            "and barcode box. Plus an Amazon Ads bulk-sheet optimizer built on your own exported reports.")
     nav = "".join(f'<a href="{href}" class="{"on" if key == active else ""}">{label}</a>' for key, href, label in (
         ("cover", "/#inspect", "Cover check"), ("calc", "/#calculator", "Calculator"), ("ads", "/ads", "Ads bulk sheet"),
         ("pricing", "/#pricing", "Pricing"), ("support", "/support", "Support")))
     robots = '<meta name="robots" content="noindex">' if noindex else ""
+    canon = f"{BASE}{'' if canonical_path == '/' else (canonical_path if canonical_path.startswith('/') else ('/' + canonical_path))}"
+    jld = json.dumps({
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": title,
+        "applicationCategory": "DesignApplication",
+        "operatingSystem": "Web",
+        "url": canon,
+        "description": desc,
+        "offers": {"@type": "Offer", "price": "0.00", "priceCurrency": "USD"},
+    })
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(title)}</title>
-<meta name="description" content="{e(desc)}">{robots}<link rel="canonical" href="{e(BASE)}">
-<meta property="og:title" content="{e(title)}"><meta property="og:description" content="{e(desc)}">
+<meta name="description" content="{e(desc)}">{robots}<link rel="canonical" href="{e(canon)}">
+<meta property="og:title" content="{e(title)}"><meta property="og:description" content="{e(desc)}"><meta property="og:url" content="{e(canon)}">
+<script type="application/ld+json">{jld}</script>
 <link rel="alternate" type="text/markdown" href="/llms.txt"><link rel="service-desc" href="/openapi.json">
 <style>{CSS}</style></head><body>
 <header class="top"><div class="wrap"><a class="brand" href="/"><i></i>{e(BRAND)}</a><nav class="links">{nav}</nav>
@@ -118,7 +131,7 @@ async function api(url,opts){let r;try{r=await fetch(url,opts)}catch(_){return {
 function badge(s){const m={pass:'green',warn:'amber',fail:'red',fixable:'amber',refused:'red',paid:'green',pending:'amber'};return '<span class="badge '+(m[s]||'gray')+'">'+esc(s)+'</span>'}
 function fmtIn(m){return m?esc(m.in.toFixed(4))+' in':''}
 async function checkout(plan,jobId,btn){if(btn)btn.disabled=true;let go=false;try{const r=await api('/v1/checkout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan:plan,job_id:jobId||null})});
-if(r.ok&&r.body.checkout_url){go=true;location.href=r.body.checkout_url;return}alert(r.body.error||'Checkout unavailable')}finally{if(btn&&!go)btn.disabled=false}}
+const cu=(r.body&&(r.body.checkout_url||r.body.resume_checkout_url));if(cu){go=true;location.href=cu;return}alert((r.body&&r.body.error)||'Checkout unavailable')}finally{if(btn&&!go)btn.disabled=false}}
 document.addEventListener('click',ev=>{const b=ev.target.closest('[data-plan]');if(b){ev.preventDefault();checkout(b.dataset.plan,b.dataset.job||null,b)}});
 """
 
@@ -156,9 +169,9 @@ def pricing_cells() -> str:
         ("12-Cover Formatter Pack", "$99", "", ["12 cover repairs ($8.25 each)", "Series, box sets, client work",
                                                 "Redeem with X-Order-Id or MCP", "Credits never expire"],
          '<button class="btn" type="button" data-plan="cover_pack_12">Buy 12-pack</button>'),
-        ("Ads Bulk-Sheet Pro", "$29", "/mo", ["Unlimited Search Term Report analyses", "Upload-ready bulk CSV each time",
-                                              "Negatives, bid cuts, graduations", "Cancel any time"],
-         '<button class="btn" type="button" data-plan="ads_pro_monthly">Start Pro</button>'),
+        ("Amazon Ads Bulk Sheet", "$9", " / $29 mo", ["$9 single upload-ready bulk CSV, or $29/mo unlimited",
+                                              "Negatives, bid cuts, exact graduations", "Works from your exported files", "Zero Amazon login needed"],
+         '<a class="btn" href="/ads">Analyze ads free</a>'),
     ]
     cells = []
     for name, price, unit, feats, cta in tiers:
@@ -187,7 +200,7 @@ const b=$('#inspectbtn');b.disabled=true;b.textContent='Inspecting...';let r;try
 if(!r.ok){$('#result').innerHTML='<div class="err">'+esc(r.body.error||'Error')+'</div>';return}render(r.body)});
 function render(d){const cls=d.status==='pass'?'ok':(d.status==='fixable'?'warn':'bad');
 const title=d.status==='pass'?'Matches KDP. Upload it as is.':(d.status==='fixable'?'Will be rejected as is. We can fix it.':'Not fixable automatically.');
-let offer='';if(d.offer&&d.offer.for_sale){offer='<div class="row"><button class="btn primary" data-plan="single_cover" data-job="'+esc(d.job_id)+'">Repair this cover: $15</button>'+
+let offer='';if(d.offer&&d.offer.for_sale){offer='<div class="note" style="margin-bottom:8px"><b>Repaired PDF preview spec:</b> '+d.expected.full_width.in.toFixed(4)+' x '+d.expected.full_height.in.toFixed(4)+' in ('+d.expected.mediabox_pt[2]+' x '+d.expected.mediabox_pt[3]+' pt), centered '+d.spine.expected_width.in.toFixed(4)+' in spine, +0.125 in mirrored bleed, vector text preserved.</div><div class="row"><button class="btn primary" data-plan="single_cover" data-job="'+esc(d.job_id)+'">Repair this cover: $15</button>'+
 '<span class="row"><input type="text" id="orderkey" placeholder="ord_... (12-pack key)" style="width:230px"><button class="btn" id="redeem">Use pack credit</button></span></div>'}
 else if(d.offer){offer='<p class="note">'+d.offer.why.map(esc).join('<br>')+'</p>'}
 const rows=d.checks.map(c=>'<tr class="'+c.status+'"><td>'+esc(c.id.replace('_',' '))+'</td><td>'+badge(c.status)+'</td><td>'+esc(c.message)+'</td></tr>').join('');
@@ -205,6 +218,14 @@ $('#result').innerHTML='<div class="verdict '+cls+'"><div class="stat"><span cla
 const rb=$('#redeem');if(rb)rb.addEventListener('click',async()=>{const k=$('#orderkey').value.trim();if(!k)return;rb.disabled=true;
 let r;try{r=await api('/v1/covers/'+d.job_id+'/repair',{method:'POST',headers:{'X-Order-Id':k}})}finally{rb.disabled=false}
 $('#delivery').innerHTML=r.ok?'<div class="verdict ok"><span class="big">Print-ready PDF</span><a class="btn primary" href="'+esc(r.body.download_url)+'">Download cover PDF</a></div>':'<div class="err">'+esc(r.body.error)+'</div>'})}
+['trim','pages','paper','tw','th'].forEach(k=>{const ce=$('#c'+k),ie=$('#i'+k);if(ce&&ie)ce.addEventListener('change',()=>{ie.value=ce.value;ie.dispatchEvent(new Event('change'))})});
+const scb=$('#samplecoverbtn');if(scb)scb.addEventListener('click',async()=>{scb.disabled=true;scb.textContent='Loading sample...';
+try{const resp=await fetch('/v1/cover/sample-rejected.pdf');const blob=await resp.blob();
+$('#itrim').value='6x9';$('#ipages').value='240';$('#ipaper').value='white';
+const fd=new FormData();fd.append('file',blob,'sample-6x9-no-bleed.pdf');fd.append('trim_w','6');fd.append('trim_h','9');fd.append('page_count','240');fd.append('paper_type','white');
+const r=await api('/v1/covers/inspect',{method:'POST',body:fd});if(r.ok)render(r.body)}finally{scb.disabled=false;scb.textContent='Try sample rejected 6x9 cover'}});
+const qjob=new URLSearchParams(location.search).get('job');
+if(qjob){api('/v1/jobs/'+encodeURIComponent(qjob)).then(r=>{if(r.ok&&r.body&&r.body.report&&r.body.kind==='cover'){const rep=r.body.report;rep.job_id=r.body.job_id;rep.offer=r.body.offer;render(rep)}})}
 calc();
 """
 
@@ -230,7 +251,7 @@ def home_page() -> str:
 <label class="f span4">Cover file (PDF, PNG or JPG, max 60 MB)<input type="file" id="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"></label>
 {_spec_fields("i")}
 <label class="f span2">Page count the cover was designed for (optional)<input type="number" id="srcpages" min="24" max="828" placeholder="only if the page count changed"></label>
-<div class="span4"><button class="btn primary" id="inspectbtn" type="submit">Inspect cover (free)</button></div></form>
+<div class="span4 row"><button class="btn primary" id="inspectbtn" type="submit">Inspect cover (free)</button><button class="btn" id="samplecoverbtn" type="button">Try sample rejected 6x9 cover</button><span class="note">Free diagnostic. Optional deterministic repair is $15 (refused and never charged if under 200 DPI or over 12% stretch; unpaid uploads auto-deleted after 30 days).</span></div></form>
 <div id="result"></div>
 </div></section>
 <section><div class="wrap"><div class="eyebrow"><b>03</b> / how the repair works</div><h2>Deterministic. No AI redraw.</h2>
@@ -274,8 +295,17 @@ if(d.tier==='paid'){html+='<div class="tablewrap"><table><tr><th>Bleeder target<
 d.flags.bleeders.map(t=>'<tr class="warn"><td>'+esc(t.targeting)+' <span class="dim">'+esc(t.match_type)+'</span></td><td class="num">'+(t.acos*100).toFixed(1)+'%</td><td class="num">'+t.orders+'</td><td class="num">'+t.spend.toFixed(2)+'</td></tr>').join('')+'</table></div>'+
 '<div class="verdict ok"><div class="stat"><span class="eyebrow">Bulk sheet ready</span><span class="big">'+s.rows_ready_to_upload+' rows ready, '+s.rows_needing_ids+' need IDs</span></div><div class="row"><a class="btn primary" href="'+esc(d.bulk_csv_url)+'">Download bulk CSV</a><a class="btn" href="'+esc(d.review_csv_url)+'">Rows needing IDs</a></div></div>'+
 '<div class="label" style="margin-top:18px"><span>Before you upload</span></div><div class="term">'+d.instructions.map((x,i)=>(i+1)+'. '+esc(x)).join('\n')+'</div>'}
-else{html+='<div class="verdict warn"><div class="stat"><span class="eyebrow">Free summary</span><span class="big">Get the upload-ready bulk sheet</span><span class="note">Negative exact rows, bid cuts and exact-match graduations with your campaign IDs.</span></div><button class="btn primary" data-plan="ads_pro_monthly">Start Pro: $29/mo</button></div>'}
+else{const rdy=s.rows_ready_to_upload||0,rev=s.rows_needing_ids||0;
+const idNote=rdy>0?(rdy+' upload-ready bulk rows + '+rev+' review rows matched to your Campaign/Ad Group IDs.'):('0 rows have Campaign IDs yet ('+rev+' action rows generated). Attach your Bulk Operations file above so every row is 1-click uploadable, or unlock the review CSV as is.');
+html+='<div class="verdict warn"><div class="stat"><span class="eyebrow">Free summary: '+cur+' '+s.wasted_spend.toFixed(2)+' wasted spend found</span><span class="big">'+(rdy>0?('Download '+rdy+' upload-ready bulk rows'):('Attach Bulk File for IDs, or download '+rev+' review rows'))+'</span><span class="note">'+esc(idNote)+'</span></div><div class="row"><button class="btn primary" data-plan="single_ads_sheet" data-job="'+esc(d.job_id)+'">Download this CSV: $9</button><button class="btn" data-plan="ads_pro_monthly">Unlimited Pro: $29/mo</button></div></div>'}
 $('#adsout').innerHTML=html});
+const sab=$('#sampleadsbtn');if(sab)sab.addEventListener('click',async()=>{sab.disabled=true;sab.textContent='Running sample...';
+try{const sf=await api('/v1/ads/sample-files');if(sf.ok){const fd=new FormData();
+fd.append('report',new Blob([sf.body.search_term_report],{type:'text/csv'}),'sample_search_terms.csv');
+fd.append('bulk_file',new Blob([sf.body.bulk_file],{type:'text/csv'}),'sample_bulk_export.csv');
+const r=await api('/v1/ads/analyze?demo=1',{method:'POST',body:fd});
+if(r.ok){const d=r.body,s=d.summary,cur=esc(s.currency);
+$('#adsout').innerHTML='<div class="kv"><div><small>SPEND</small><b>'+cur+' '+s.totals.spend.toFixed(2)+'</b><small>'+s.search_terms+' search terms</small></div><div><small>WASTED SPEND</small><b>'+cur+' '+s.wasted_spend.toFixed(2)+'</b><small>'+(s.wasted_spend_share*100).toFixed(1)+'% of spend</small></div><div><small>UPLOAD-READY ROWS</small><b>'+(s.rows_ready_to_upload||0)+' ready</b><small>'+(s.rows_needing_ids||0)+' review rows</small></div><div><small>FLAGS</small><b>'+s.counts.wasted+' / '+s.counts.bleeders+' / '+s.counts.graduates+'</b><small>wasted / bleeders / graduates</small></div></div><div class="verdict ok"><div class="stat"><span class="eyebrow">Sample result (with Bulk File attached)</span><span class="big">'+(s.rows_ready_to_upload||0)+' upload-ready Amazon Ads rows generated</span><span class="note">Upload your own Search Term Report + Bulk Operations file above to generate your live sheet ($9 one-time or $29/mo Pro).</span></div></div>'}}}finally{sab.disabled=false;sab.textContent='Try sample Search Term + Bulk files'}});
 """
 
 
@@ -298,7 +328,7 @@ def ads_page() -> str:
 <label class="f span2">Graduate to campaign ID (optional)<input type="text" id="graduate_campaign_id"></label>
 <label class="f span2">Graduate to ad group ID (optional)<input type="text" id="graduate_ad_group_id"></label>
 <label class="f span2">Pro order key (ord_...)<input type="text" id="adskey" placeholder="leave empty for the free summary"></label>
-<div class="span4"><button class="btn primary" id="adsbtn" type="submit">Analyze</button></div></form>
+<div class="span4 row"><button class="btn primary" id="adsbtn" type="submit">Analyze my files (free summary)</button><button class="btn" id="sampleadsbtn" type="button">Try sample Search Term + Bulk files</button></div></form>
 <div id="adsout"></div>
 <p class="note" style="margin-top:18px">Where to find the files: Amazon Ads console &gt; Measurement and Reporting &gt; Sponsored ads reports &gt; Sponsored Products &gt; Search term. For IDs: Bulk operations &gt; Create spreadsheet for download. With no target ACOS and a list price plus royalty, the break-even ACOS is used.</p>
 </div></section>
@@ -314,7 +344,7 @@ def ads_page() -> str:
     return shell(f"{BRAND}: Amazon Ads search term bulk-sheet optimizer for KDP", body, "ads",
                  description="Turn your exported Amazon Ads Search Term Report into negative exact keywords, bid cuts and "
                              "exact-match graduations as a bulk sheet you review and upload.",
-                 scripts=f"<script>{ADS_JS}</script>")
+                 scripts=f"<script>{ADS_JS}</script>", canonical_path="/ads")
 
 
 def agent_page() -> str:
@@ -355,7 +385,7 @@ x402      {e(billing.X402_PRICE_USDC)} USDC per repair_kdp_cover_pdf or generate
 Orders    $15 single cover, $99 12-cover pack, $29/mo Ads Pro; send X-Order-Id or MCP arg order_id
 Gate      repairs refused (never charged) under {int(ce.MIN_FIX_DPI)} DPI effective or over {int(ce.MAX_DISTORTION_PCT)}% panel distortion</pre>
 </div></section>"""
-    return shell(f"{BRAND}: agent and MCP access", body, agent=True)
+    return shell(f"{BRAND}: agent and MCP access", body, agent=True, canonical_path="/agent")
 
 
 ORDER_JS = r"""
@@ -364,7 +394,7 @@ if(!r.ok){$('#ord').innerHTML='<div class="err">'+esc(r.body.error)+'</div>';ret
 let h='<div class="kv"><div><small>STATUS</small><b>'+badge(o.status)+'</b></div><div><small>PLAN</small><b style="font-size:16px">'+esc(o.plan_name)+'</b></div>'+
 '<div><small>AMOUNT</small><b>$'+esc(o.amount_usd)+'</b></div><div><small>CREDITS LEFT</small><b>'+(o.credits_remaining==null?'unlimited':o.credits_remaining)+'</b></div></div>';
 (o.deliveries||[]).forEach(d=>{h+=d.error?'<div class="err">'+esc(d.error)+'</div>':'<div class="verdict ok"><div class="stat"><span class="eyebrow">'+esc(d.source_name||d.job_id)+'</span><span class="big">Print-ready cover</span><span class="note mono">sha256 '+esc(d.output_sha256)+'</span></div><a class="btn primary" href="'+esc(d.download_url)+'">Download PDF</a></div>'});
-if(o.plan==='ads_pro_monthly'&&o.status==='paid')h+='<p class="note">Ads Pro is active. Use this order key on <a href="/ads">/ads</a> or as X-Order-Id.</p>';
+if(o.ads_delivery){h+='<div class="verdict ok"><div class="stat"><span class="eyebrow">Amazon Ads Bulk Sheet</span><span class="big">Upload-ready CSV</span></div><div class="row"><a class="btn primary" href="'+esc(o.ads_delivery.bulk_csv_url)+'">Download bulk CSV</a><a class="btn" href="'+esc(o.ads_delivery.review_csv_url)+'">Rows needing IDs</a></div></div>'}if(o.plan==='ads_pro_monthly'&&o.status==='paid')h+='<p class="note">Ads Pro is active. Use this order key on <a href="/ads">/ads</a> or as X-Order-Id.</p>';
 if(o.plan==='cover_pack_12'&&o.status==='paid')h+='<p class="note">Inspect covers on <a href="/#inspect">the home page</a> and redeem with this order key.</p>';
 $('#ord').innerHTML=h;if(o.status==='pending')setTimeout(load,2500)}
 load();
@@ -428,7 +458,7 @@ def legal_page(kind: str) -> str:
     body = (f'<section class="hero"><div class="wrap legal"><div class="eyebrow"><b>Legal</b> / {e(kind)}</div>'
             f'<h1 style="font-size:clamp(32px,4vw,52px)">{e(spec["title"])}</h1>'
             f'<p class="note">Play Rockets LLC. Effective 2026-12-12.</p>{parts}</div></section>')
-    return shell(f"{BRAND}: {spec['title']}", body)
+    return shell(f"{BRAND}: {spec['title']}", body, canonical_path=f"/{kind}")
 
 
 SUPPORT_JS = r"""
@@ -448,7 +478,7 @@ def support_page() -> str:
 <label class="f span4">Message<textarea id="smsg" rows="7" required></textarea></label>
 <div class="span4"><button class="btn primary" type="submit">Send</button></div></form><div id="sout"></div>
 <p class="note">Lost your order key? Include the email you paid with and the date; we can find the order in Stripe.</p></div></section>"""
-    return shell(f"{BRAND}: support", body, "support", scripts=f"<script>{SUPPORT_JS}</script>")
+    return shell(f"{BRAND}: support", body, "support", scripts=f"<script>{SUPPORT_JS}</script>", canonical_path="/support")
 
 
 def llms_txt() -> str:
@@ -482,3 +512,44 @@ def llms_txt() -> str:
 ## Policies
 - {BASE}/terms, {BASE}/privacy, {BASE}/refunds, {BASE}/support
 """
+
+
+def guide_page(g: Dict[str, Any]) -> str:
+    steps_html = "".join(f"<li>{e(s)}</li>" for s in g["fix_steps"])
+    related = "".join(
+        f'<a class="cell" href="{e(x["path"])}" style="text-decoration:none;display:block"><b>{e(x["title"][:68])}</b><p class="note" style="margin-top:6px">{e(x["verbatim"][:110])}</p></a>'
+        for x in seo_guides.EXACT_GUIDES[:6] if x["path"] != g["path"]
+    )[:4000]
+    preset_js = (
+        f"<script>document.addEventListener('DOMContentLoaded',()=>{{['c','i'].forEach(p=>{{const t=$('#'+p+'trim'),pg=$('#'+p+'pages'),pa=$('#'+p+'paper');"
+        f"if(t)t.value='{e(g['trim'])}';if(pg)pg.value='{int(g['pages'])}';if(pa)pa.value='{e(g['paper'])}'}});calc()}});</script>"
+    )
+    body = f"""
+<section class="hero"><div class="wrap">
+<div class="eyebrow"><b>KDP rejection &amp; dimension guide</b> / exact preflight</div>
+<h1>{g['h1']}</h1>
+<div class="term" style="margin-top:18px">KDP message / spec: {e(g['verbatim'])}</div>
+<p class="lede" style="margin-top:16px">{e(g['why'])}</p>
+<ul style="margin-top:16px;color:var(--muted);line-height:1.7">{steps_html}</ul>
+<div class="row" style="margin-top:24px"><a class="btn primary" href="#inspect">Inspect my rejected PDF free</a><a class="btn" href="#calculator">Download exact SVG blueprint</a></div>
+</div></section>
+<section id="calculator"><div class="wrap">
+<div class="eyebrow"><b>01</b> / prefilled calculator ({e(g['trim'])} in, {int(g['pages'])} pages)</div><h2>Exact full-wrap dimensions.</h2>
+<div class="form" style="margin-top:20px">{_spec_fields("c")}<div class="span4"><button class="btn primary" id="calcbtn" type="button">Recalculate</button></div></div>
+<div id="calcout"></div>
+</div></section>
+<section id="inspect"><div class="wrap">
+<div class="eyebrow"><b>02</b> / free PDF overlay diagnostic</div><h2>Check your cover file before re-submitting to KDP.</h2>
+<form id="inspectform" class="form" style="margin-top:20px">
+<label class="f span4">Cover file (PDF, PNG or JPG, max 60 MB)<input type="file" id="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"></label>
+{_spec_fields("i")}
+<label class="f span2">Page count the cover was designed for (optional)<input type="number" id="srcpages" min="24" max="828" placeholder="only if the page count changed"></label>
+<div class="span4 row"><button class="btn primary" id="inspectbtn" type="submit">Inspect cover (free)</button><button class="btn" id="samplecoverbtn" type="button">Try sample rejected 6x9 cover</button><span class="note">Optional print-ready PDF repair: $15 (refused and never charged if under 200 DPI or over 12% distortion).</span></div></form>
+<div id="result"></div>
+</div></section>
+<section><div class="wrap"><div class="eyebrow"><b>03</b> / related KDP fixes</div><h2>Common KDP preflight errors</h2>
+<div class="grid g3" style="margin-top:18px">{related}</div></div></section>
+"""
+    return shell(f"{g['title']} | {BRAND}", body, "cover", description=g["why"][:160],
+                 scripts=f"<script>{HOME_JS}</script>{preset_js}", canonical_path=g["path"])
+

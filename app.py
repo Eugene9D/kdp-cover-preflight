@@ -23,6 +23,7 @@ import billing
 import cover_engine as ce
 import mcp_server
 import pages
+import seo_guides
 import service
 
 ROOT = Path(__file__).resolve().parent
@@ -40,7 +41,7 @@ app.state.stripe = billing.StripeClient()
 app.state.x402_verifier = None
 app.state.store.purge_old_jobs()
 
-PAGE_PATHS = {"/", "/ads", "/agent", "/terms", "/privacy", "/refunds", "/support"}
+PAGE_PATHS = {"/", "/ads", "/agent", "/terms", "/privacy", "/refunds", "/support"} | set(seo_guides.GUIDE_BY_PATH.keys())
 
 
 # --------------------------------------------------------------------------- helpers
@@ -108,7 +109,7 @@ async def read_upload(upload: Optional[UploadFile], limit: int, name: str) -> by
 
 
 # --------------------------------------------------------------------------- pages
-@app.get("/", response_class=HTMLResponse, include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False)
 def home(request: Request):
     if "text/markdown" in request.headers.get("accept", ""):
         return PlainTextResponse(pages.llms_txt(), media_type="text/markdown; charset=utf-8")
@@ -164,8 +165,8 @@ def robots():
 
 @app.get("/sitemap.xml", include_in_schema=False)
 def sitemap():
-    urls = "".join(f"<url><loc>{service.BASE_URL}{p}</loc></url>" for p in ("/", "/ads", "/agent", "/terms", "/privacy",
-                                                                             "/refunds", "/support", "/llms.txt"))
+    all_paths = ("/", "/ads", "/agent", "/terms", "/privacy", "/refunds", "/support", "/llms.txt") + tuple(seo_guides.GUIDE_BY_PATH.keys())
+    urls = "".join(f"<url><loc>{service.BASE_URL}{p}</loc></url>" for p in all_paths)
     return Response(f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>',
                     media_type="application/xml")
 
@@ -238,6 +239,10 @@ async def inspect(request: Request, file: UploadFile = File(...), trim_w: float 
 @app.get("/v1/jobs/{job_id}", tags=["cover"], summary="Stored inspection report")
 def job(request: Request, job_id: str):
     job_row, report = service.job_report(request.app.state.store, job_id)
+    if job_row["kind"] == "cover" and isinstance(report, dict):
+        ov = request.app.state.store.job_dir(job_id) / "overlay.svg"
+        if ov.is_file():
+            report = {**report, "overlay_svg": ov.read_text(encoding="utf-8")}
     return {"job_id": job_id, "kind": job_row["kind"], "status": job_row["status"], "paid": bool(job_row["paid_via"]),
             "report": report, "offer": service.cover_offer(report, job_id) if job_row["kind"] == "cover" and report else None}
 
@@ -397,3 +402,53 @@ async def mcp(request: Request):
 def mcp_get():
     return JSONResponse({"error": "This server does not offer a server-initiated SSE stream; POST JSON-RPC messages."},
                         status_code=405, headers={"Allow": "POST"})
+
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#111214"/><rect x="6" y="6" width="20" height="20" fill="none" stroke="#4875ff" stroke-width="3"/></svg>'
+    return Response(svg, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/v1/cover/sample-rejected.pdf", include_in_schema=False)
+def sample_rejected_pdf():
+    import io
+    from reportlab.pdfgen import canvas
+    dims = ce.compute_dimensions(6.0, 9.0, 240, "white")
+    w_in = dims["full_width"]["in"] - 0.25
+    h_in = 9.0
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(w_in * 72, h_in * 72), invariant=1)
+    c.setFillColorRGB(0.11, 0.18, 0.34)
+    c.rect(0, 0, w_in * 72, h_in * 72, fill=1, stroke=0)
+    c.setFillColorRGB(0.85, 0.55, 0.12)
+    c.rect(6.0 * 72, 0, dims["spine_width"]["in"] * 72, h_in * 72, fill=1, stroke=0)
+    c.setFillColorRGB(0.95, 0.95, 0.95)
+    c.setFont("Helvetica-Bold", 22)
+    c.drawString((6.0 + dims["spine_width"]["in"] + 0.75) * 72, 6.8 * 72, "SAMPLE KDP PAPERBACK")
+    c.setFont("Helvetica", 12)
+    c.drawString(0.8 * 72, 5.2 * 72, "Exported at 6x9 trim without 0.125 in outer bleed.")
+    c.showPage()
+    c.save()
+    return Response(buf.getvalue(), media_type="application/pdf",
+                    headers={"Content-Disposition": 'inline; filename="sample-6x9-no-bleed.pdf"'})
+
+
+@app.get("/v1/ads/sample-files", include_in_schema=False)
+def ads_sample_files():
+    fix = ROOT / "tests" / "fixtures"
+    return {
+        "search_term_report": (fix / "search_term_report.csv").read_text(encoding="utf-8"),
+        "bulk_file": (fix / "bulk_file.csv").read_text(encoding="utf-8"),
+    }
+
+
+for _gpath, _gspec in seo_guides.GUIDE_BY_PATH.items():
+    app.add_api_route(
+        _gpath,
+        (lambda spec: (lambda: HTMLResponse(pages.guide_page(spec))))(_gspec),
+        methods=["GET", "HEAD"],
+        response_class=HTMLResponse,
+        include_in_schema=False,
+    )

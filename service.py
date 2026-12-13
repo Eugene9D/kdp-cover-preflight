@@ -172,6 +172,17 @@ def order_view(client: billing.StripeClient, store: billing.Store, order_id: str
     if order["plan"] == "ads_pro_monthly":
         out["ads_pro_active"] = order["status"] == "paid"
         out["how_to_use"] = "Send header X-Order-Id with POST /v1/ads/analyze, or pass order_id to the MCP tool."
+    if order["plan"] == "single_ads_sheet" and order["status"] == "paid" and order["job_id"]:
+        aj = store.job(order["job_id"])
+        if aj and aj["kind"] == "ads":
+            if not aj["paid_via"]:
+                store.update_job(aj["job_id"], status="delivered", paid_via="order:" + order_id, order_id=order_id)
+                store.execute("UPDATE orders SET credits_used=1, updated_at=strftime('%s','now') WHERE order_id=? AND credits_used=0", (order_id,))
+            out["ads_delivery"] = {
+                "job_id": aj["job_id"],
+                "bulk_csv_url": f"{BASE_URL}/v1/ads/{aj['job_id']}/bulk.csv",
+                "review_csv_url": f"{BASE_URL}/v1/ads/{aj['job_id']}/review.csv",
+            }
     return out
 
 
@@ -185,9 +196,16 @@ def run_ads(store: billing.Store, report_bytes: bytes, filename: str, options: D
                          options.get("royalty_rate"))
     access = None
     if order_id:
-        if not billing.ads_pro_active(store, order_id):
-            raise billing.BillingError("This order key does not have an active Ads Bulk-Sheet Pro subscription", 402)
-        access = {"rail": "ads_pro_monthly", "order_id": order_id}
+        if billing.ads_pro_active(store, order_id):
+            access = {"rail": "ads_pro_monthly", "order_id": order_id}
+        else:
+            ord_row = store.one("SELECT * FROM orders WHERE order_id=?", (order_id,))
+            if ord_row and ord_row["plan"] == "single_ads_sheet" and ord_row["status"] == "paid" and int(ord_row["credits_total"]) > int(ord_row["credits_used"]):
+                cur_c = store.execute("UPDATE orders SET credits_used=credits_used+1, updated_at=strftime('%s','now') WHERE order_id=? AND credits_used < credits_total", (order_id,))
+                if cur_c.rowcount == 1:
+                    access = {"rail": "single_ads_sheet", "order_id": order_id}
+            if not access:
+                raise billing.BillingError("This order key does not have an active Ads Pro subscription or unused bulk-sheet credit", 402)
     elif base_tx or solana_sig:
         access = billing.verify_x402(store, "ads_bulksheet", base_tx, solana_sig, None, verifier)
     job_id = store.new_job("ads", {k: v for k, v in options.items() if k not in ("bulk_bytes",) and isinstance(v, (str, int, float))},
@@ -204,11 +222,18 @@ def run_ads(store: billing.Store, report_bytes: bytes, filename: str, options: D
                 "bulk_csv_url": f"{BASE_URL}/v1/ads/{job_id}/bulk.csv",
                 "review_csv_url": f"{BASE_URL}/v1/ads/{job_id}/review.csv"}
     if allow_free and billing.claim_free(store, visitor, "ads_summary"):
-        store.update_job(job_id, status="free_summary", paid_via=None, report_json=json.dumps(result["summary"], sort_keys=True))
+        folder = store.job_dir(job_id)
+        (folder / "amazon-ads-bulk-upload.csv").write_text(result["bulk_csv"], encoding="utf-8")
+        (folder / "needs-ids-review.csv").write_text(result["review_csv"], encoding="utf-8")
+        store.update_job(job_id, status="free_summary", paid_via=None,
+                         report_json=json.dumps(result["summary"], sort_keys=True),
+                         output_path=str(folder / "amazon-ads-bulk-upload.csv"),
+                         output_sha256=hashlib.sha256(result["bulk_csv"].encode()).hexdigest())
         return {"tier": "free", "job_id": job_id, "summary": ads.free_summary(result),
-                "upgrade": {"ads_pro_monthly": "$29/mo unlimited", "x402": f"{billing.X402_PRICE_USDC} USDC per bulk sheet",
+                "upgrade": {"single_ads_sheet": "$9 one-time download", "ads_pro_monthly": "$29/mo unlimited",
+                            "x402": f"{billing.X402_PRICE_USDC} USDC per bulk sheet",
                             "checkout": f"{BASE_URL}/v1/checkout"},
-                "note": "This is your free bleeder summary. The upload-ready bulk sheet needs Pro or an x402 payment."}
+                "note": "This is your free bleeder summary. Unlock this upload-ready bulk sheet for $9 one-time, $29/mo unlimited Pro, or x402."}
     store.update_job(job_id, status="payment_required")
     challenge = billing.x402_challenge(BASE_URL, "/v1/ads/analyze", "One upload-ready Amazon Ads bulk sheet",
                                        "Free summary already used on this network")

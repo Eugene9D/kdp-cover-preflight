@@ -62,6 +62,9 @@ PLANS: Dict[str, Dict[str, Any]] = {
     "cover_pack_12": {"name": "KDP 12-Cover Formatter Pack", "amount_cents": 9900, "mode": "payment", "credits": 12,
                       "scope": "cover", "label": "$99",
                       "description": "Twelve KDP paperback cover repairs for a series, box set or client list."},
+    "single_ads_sheet": {"name": "Single Amazon Ads Bulk Sheet", "amount_cents": 900, "mode": "payment",
+                         "credits": 1, "scope": "ads", "label": "$9",
+                         "description": "One upload-ready Amazon Ads bulk sheet CSV with negative exacts, bid cuts and graduations."},
     "ads_pro_monthly": {"name": "KDP & Amazon Ads Bulk-Sheet Pro", "amount_cents": 2900, "mode": "subscription",
                         "interval": "month", "credits": 0, "scope": "ads", "label": "$29/mo",
                         "description": "Unlimited Search Term Report analyses with upload-ready Amazon Ads bulk sheets."},
@@ -420,34 +423,56 @@ def create_checkout(client: StripeClient, store: Store, plan: str, base_url: str
     if not client.configured:
         raise BillingError("Card checkout is not configured on this server yet. Use the x402 USDC rail or open a "
                            "ticket at /support.", 503)
+    if plan == "single_ads_sheet" and job_id:
+        ajob = store.job(job_id)
+        if not ajob or ajob["kind"] != "ads":
+            raise BillingError("single_ads_sheet job_id must reference an analyzed ads job", 400)
+        if ajob["paid_via"]:
+            raise BillingError("This ads bulk sheet is already paid for.", 409)
     if plan == "single_cover":
         reconcile_single_pending(client, store, job_id)
     order_id = new_order_id()
     now = int(time.time())
-    bound = job_id if plan == "single_cover" else None
-    cur = store.execute(
-        "INSERT INTO orders (order_id, plan, status, amount_cents, credits_total, job_id, created_at, updated_at) "
-        "SELECT ?,?,'pending',?,?,?,?,? WHERE ? IS NULL OR ("
-        "EXISTS (SELECT 1 FROM jobs WHERE job_id=? AND paid_via IS NULL AND source_path IS NOT NULL) "
-        "AND NOT EXISTS (SELECT 1 FROM orders WHERE job_id=? AND plan='single_cover' AND status IN ('pending','paid')) "
-        "AND NOT EXISTS (SELECT 1 FROM job_claims WHERE job_id=? AND created_at>?))",
-        (order_id, plan, spec["amount_cents"], spec["credits"], bound, now, now, bound, bound, bound, bound,
-         now - CLAIM_STALE_SECONDS))
+    bound = job_id if plan == "single_cover" else (job_id if plan == "single_ads_sheet" and job_id else None)
+    if plan == "single_cover":
+        cur = store.execute(
+            "INSERT INTO orders (order_id, plan, status, amount_cents, credits_total, job_id, created_at, updated_at) "
+            "SELECT ?,?,'pending',?,?,?,?,? WHERE ? IS NULL OR ("
+            "EXISTS (SELECT 1 FROM jobs WHERE job_id=? AND paid_via IS NULL AND source_path IS NOT NULL) "
+            "AND NOT EXISTS (SELECT 1 FROM orders WHERE job_id=? AND plan='single_cover' AND status IN ('pending','paid')) "
+            "AND NOT EXISTS (SELECT 1 FROM job_claims WHERE job_id=? AND created_at>?))",
+            (order_id, plan, spec["amount_cents"], spec["credits"], bound, now, now, bound, bound, bound, bound,
+             now - CLAIM_STALE_SECONDS))
+    else:
+        cur = store.execute(
+            "INSERT INTO orders (order_id, plan, status, amount_cents, credits_total, job_id, created_at, updated_at) "
+            "VALUES (?,?,'pending',?,?,?,?,?)",
+            (order_id, plan, spec["amount_cents"], spec["credits"], bound, now, now))
     if cur.rowcount != 1:
+        extra_resume = {}
+        existing = store.one("SELECT order_id, stripe_session_id, status FROM orders WHERE job_id=? AND plan='single_cover' "
+                             "AND status IN ('pending','paid') ORDER BY created_at DESC LIMIT 1", (bound,))
+        if existing and existing["status"] == "pending" and existing["stripe_session_id"] and client.configured:
+            try:
+                sess = client.request("GET", f"/v1/checkout/sessions/{existing['stripe_session_id']}")
+                if isinstance(sess.get("url"), str) and sess["url"].startswith("https://"):
+                    extra_resume = {"resume_checkout_url": sess["url"], "order_id": existing["order_id"]}
+            except BillingError:
+                pass
         raise BillingError("This cover already has an open or paid checkout. Finish that checkout, or retry after it "
-                           f"expires ({CHECKOUT_TTL_SECONDS // 60} minutes).", 409)
+                           f"expires ({CHECKOUT_TTL_SECONDS // 60} minutes).", 409, extra_resume)
     price: Dict[str, Any] = {"currency": "usd", "unit_amount": spec["amount_cents"],
                              "product_data": {"name": spec["name"], "description": spec["description"]}}
     if spec["mode"] == "subscription":
         price["recurring"] = {"interval": spec["interval"]}
     metadata = {"service": SERVICE, "plan": plan, "order_id": order_id}
-    if job_id and plan == "single_cover":
+    if job_id and plan in ("single_cover", "single_ads_sheet"):
         metadata["job_id"] = job_id
     params: Dict[str, Any] = {
         "mode": spec["mode"], "line_items": [{"quantity": 1, "price_data": price}], "metadata": metadata,
         "client_reference_id": order_id,
         "success_url": f"{base_url}/order/{order_id}?session_id={{CHECKOUT_SESSION_ID}}",
-        "cancel_url": f"{base_url}/?checkout=cancelled#pricing",
+        "cancel_url": (f"{base_url}/?checkout=cancelled&job={job_id}#inspect" if plan == "single_cover" and job_id else (f"{base_url}/ads?checkout=cancelled&job={job_id}" if plan == "single_ads_sheet" and job_id else f"{base_url}/?checkout=cancelled#pricing")),
         "custom_text": {"submit": {"message": f"Your order key is {order_id}. Keep it: it re-downloads your files. "
                                               f"Terms: {base_url}/terms"}},
     }
